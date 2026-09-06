@@ -67,6 +67,7 @@ registerClientHandlers(bot)
 
 // Express
 const app = express()
+app.set('trust proxy', 1)
 app.use(express.json())
 
 const contactLimiter = rateLimit({ windowMs: 60_000, max: 5, message: { error: 'Забагато запитів. Спробуйте через хвилину.' } })
