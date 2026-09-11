@@ -27,7 +27,7 @@ const ADDCAR_STEPS: Record<string, { next: AddCarSession['step'] | null; prompt:
   year:        { next: 'mileage',     prompt: '🔢 *Крок 4/7* — Введіть пробіг:\n_Наприклад: 85,000 км_' },
   mileage:     { next: 'engine',      prompt: '⚙️ *Крок 5/7* — Введіть двигун:\n_Наприклад: 3.0L V6 Diesel_' },
   engine:      { next: 'description', prompt: '📝 *Крок 6/7* — Введіть опис авто:' },
-  description: { next: 'category',    prompt: '🏷 *Крок 7/7* — Оберіть категорію:' },
+  description: { next: 'category',    prompt: '🏷 *Крок 7/7* — Оберіть категорію (авто або мото):' },
   category:    { next: 'photos',      prompt: '📸 *Крок 8* — Надсилайте фото (до 10 штук).\nКоли закінчите — надішліть /done' },
   photos:      { next: null,          prompt: '' },
 }

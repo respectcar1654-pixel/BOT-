@@ -24,7 +24,8 @@ export function adminMenu() {
 export function categoryKeyboard() {
   return new InlineKeyboard()
     .text('🚗 Седан', 'cat:sedan').text('🚙 SUV', 'cat:suv').row()
-    .text('🚐 Кросовер', 'cat:crossover').text('💎 Преміум', 'cat:premium')
+    .text('🚐 Кросовер', 'cat:crossover').text('💎 Преміум', 'cat:premium').row()
+    .text('🏍 Мотоцикл', 'cat:moto')
 }
 
 export const ADMIN_HELP_TEXT = `
