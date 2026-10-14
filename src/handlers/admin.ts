@@ -1,7 +1,7 @@
 import { Bot, InlineKeyboard } from 'grammy'
 import { randomUUID } from 'crypto'
-import { v2 as cloudinary } from 'cloudinary'
 import { redis } from '../services/redis'
+import { uploadTelegramPhoto } from '../services/photos'
 import { db } from '../services/db'
 import { isAdmin, notifyAllAdmins } from '../middleware/auth'
 import { adminMenu, categoryKeyboard } from './menus'
@@ -228,7 +228,7 @@ export function registerAdminHandlers(bot: Bot) {
       .text('📝 Назва', `edit_field:${car.id}:title`).text('💰 Ціна', `edit_field:${car.id}:price`).row()
       .text('📅 Рік', `edit_field:${car.id}:year`).text('🔢 Пробіг', `edit_field:${car.id}:mileage`).row()
       .text('⚙️ Двигун', `edit_field:${car.id}:engine`).text('🏷 Категорія', `edit_field:${car.id}:category`).row()
-      .text('📄 Опис', `edit_field:${car.id}:description`).row()
+      .text('📄 Опис', `edit_field:${car.id}:description`).text('🖼 Головне фото', `edit_cover:${car.id}`).row()
       .text('🔄 Змінити все + фото', `edit_full:${car.id}`).row()
       .text('🔄 Змінити все (фото зберегти)', `edit_nophoto:${car.id}`).row()
       .text('◀️ Назад', 'admin_editcar')
@@ -284,23 +284,11 @@ export function registerAdminHandlers(bot: Bot) {
     await redis.set(dedupKey, '1', { EX: 60 })
 
     try {
-      const file = await ctx.api.getFile(photo.file_id)
-      const tgUrl = `https://api.telegram.org/file/bot${process.env.TELEGRAM_BOT_TOKEN}/${file.file_path}`
-      const photoRes = await fetch(tgUrl)
-      const photoBuffer = Buffer.from(await photoRes.arrayBuffer())
-
-      const uploadResult = await new Promise<{secure_url: string}>((resolve, reject) => {
-        cloudinary.uploader.upload_stream(
-          { folder: `respect-car/${session.sessionKey}`, resource_type: 'image' },
-          (err: Error | undefined, result: {secure_url: string} | undefined) => {
-            if (err) reject(err); else resolve(result!)
-          }
-        ).end(photoBuffer)
-      })
+      const url = await uploadTelegramPhoto(ctx.api, photo.file_id, `respect-car/${session.sessionKey}`)
 
       // Атомарно додаємо URL в Redis LIST — rPush повертає новий розмір (без race condition)
       const listKey = `photos_list:${userId}`
-      const count = await redis.rPush(listKey, uploadResult.secure_url)
+      const count = await redis.rPush(listKey, url)
       await redis.expire(listKey, 7200)
 
       // Синхронізуємо сесію з поточним списком фото

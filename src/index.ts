@@ -8,6 +8,7 @@ import { isAdmin } from './middleware/auth'
 import { mainMenu, adminMenu, ADMIN_HELP_TEXT } from './handlers/menus'
 import { registerClientHandlers } from './handlers/client'
 import { registerAdminHandlers } from './handlers/admin'
+import { registerCoverHandlers } from './handlers/cover'
 
 dotenv.config()
 
@@ -19,6 +20,10 @@ cloudinary.config({
 })
 
 const bot = new Bot(process.env.TELEGRAM_BOT_TOKEN!)
+
+// First in the chain: its "leave cover mode on any other action" middleware must see
+// every command and button before their own handlers do.
+registerCoverHandlers(bot)
 
 // /start — клієнтське меню для всіх
 bot.command('start', async (ctx) => {
