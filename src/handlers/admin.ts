@@ -86,16 +86,6 @@ export function registerAdminHandlers(bot: Bot) {
     )
   })
 
-  // /deletecars
-  bot.command('deletecars', async (ctx) => {
-    if (!await isAdmin(ctx.from!.id)) return
-    const res = await db.query(`SELECT id, title, price FROM cars WHERE is_active=true ORDER BY created_at DESC LIMIT 20`)
-    if (res.rows.length === 0) { await ctx.reply('🗃 Каталог порожній'); return }
-    const kb = new InlineKeyboard()
-    for (const row of res.rows) kb.text(`❌ ${row.title} — ${row.price}`, `del_car:${row.id}`).row()
-    await ctx.reply(`🗑 *Оберіть авто для видалення:*`, { parse_mode: 'Markdown', reply_markup: kb })
-  })
-
   // Категорія
   bot.callbackQuery(/^cat:(.+)$/, async (ctx) => {
     await ctx.answerCallbackQuery()
@@ -120,47 +110,6 @@ export function registerAdminHandlers(bot: Bot) {
     if (!await isAdmin(ctx.from.id)) return
     await ctx.api.sendMessage(ctx.from.id, '/addcar')
     ctx.reply('Використайте команду /addcar')
-  })
-
-  bot.callbackQuery('admin_cars', async (ctx) => {
-    await ctx.answerCallbackQuery()
-    if (!await isAdmin(ctx.from.id)) return
-    const res = await db.query('SELECT id, title, price, is_active FROM cars ORDER BY created_at DESC LIMIT 10')
-    if (res.rows.length === 0) { await ctx.reply('🚗 Авто ще немає. Додайте через /addcar'); return }
-    const kb = new InlineKeyboard()
-    for (const car of res.rows) {
-      kb.text(`${car.is_active ? '✅' : '❌'} ${car.title} — ${car.price}`, `car_toggle:${car.id}`).row()
-      kb.text(`🗑 Видалити`, `car_delete:${car.id}`).row()
-    }
-    await ctx.reply('🚗 *Список авто:*', { parse_mode: 'Markdown', reply_markup: kb })
-  })
-
-  bot.callbackQuery(/^car_toggle:(.+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery()
-    if (!await isAdmin(ctx.from.id)) return
-    await db.query('UPDATE cars SET is_active = NOT is_active WHERE id = $1', [ctx.match[1]])
-    await ctx.reply('✅ Статус авто оновлено', { reply_markup: adminMenu() })
-  })
-
-  bot.callbackQuery(/^car_delete:(.+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery()
-    if (!await isAdmin(ctx.from.id)) return
-    try {
-      await fetch(`${process.env.SITE_URL}/api/cars/${ctx.match[1]}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${process.env.UPLOAD_SECRET}` },
-      })
-    } catch {}
-    await db.query('DELETE FROM cars WHERE id = $1', [ctx.match[1]])
-    await ctx.reply('🗑 Авто видалено', { reply_markup: adminMenu() })
-  })
-
-  bot.callbackQuery(/^del_car:(\d+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery()
-    if (!await isAdmin(ctx.from.id)) return
-    const res = await db.query(`UPDATE cars SET is_active=false WHERE id=$1 RETURNING title`, [ctx.match[1]])
-    if (res.rows.length === 0) { await ctx.reply('❌ Авто не знайдено'); return }
-    await ctx.reply(`✅ Авто *${res.rows[0].title}* прибрано з каталогу`, { parse_mode: 'Markdown' })
   })
 
   bot.callbackQuery('admin_list', async (ctx) => {
@@ -208,16 +157,6 @@ export function registerAdminHandlers(bot: Bot) {
   })
 
   // Редагування авто
-  bot.callbackQuery('admin_editcar', async (ctx) => {
-    await ctx.answerCallbackQuery()
-    if (!await isAdmin(ctx.from.id)) return
-    const res = await db.query('SELECT id, title, price FROM cars WHERE is_active = true ORDER BY id DESC LIMIT 20')
-    if (res.rows.length === 0) { await ctx.reply('🚗 Авто ще немає.', { reply_markup: adminMenu() }); return }
-    const kb = new InlineKeyboard()
-    for (const car of res.rows) kb.text(`${car.title} — ${car.price}`, `edit_car:${car.id}`).row()
-    await ctx.reply('✏️ *Оберіть авто для редагування:*', { parse_mode: 'Markdown', reply_markup: kb })
-  })
-
   bot.callbackQuery(/^edit_car:(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery()
     if (!await isAdmin(ctx.from.id)) return

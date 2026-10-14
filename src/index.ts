@@ -9,6 +9,7 @@ import { mainMenu, adminMenu, ADMIN_HELP_TEXT } from './handlers/menus'
 import { registerClientHandlers } from './handlers/client'
 import { registerAdminHandlers } from './handlers/admin'
 import { registerCoverHandlers } from './handlers/cover'
+import { registerCarListHandlers } from './handlers/carLists'
 
 dotenv.config()
 
@@ -67,6 +68,8 @@ bot.callbackQuery('admin_help', async (ctx) => {
   })
 })
 
+// Before admin: its catch-all text handler swallows commands (no next()), incl. /deletecars.
+registerCarListHandlers(bot)
 registerAdminHandlers(bot)
 registerClientHandlers(bot)
 
