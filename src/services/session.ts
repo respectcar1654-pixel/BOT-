@@ -24,6 +24,8 @@ function parse(raw: string | null): LeadSession | null {
   if (!raw) return null
   try {
     const s = JSON.parse(raw) as LeadSession
+    // The previous version's name of this step: forms open during the deploy can be finished.
+    if ((s.step as string) === 'details') s.step = 'wishes'
     return STEPS.includes(s.step) ? s : null
   } catch { return null }
 }

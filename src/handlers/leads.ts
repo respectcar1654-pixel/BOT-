@@ -45,6 +45,7 @@ const withBudget = (t: LeadType) => t === 'zayavka' || t === 'similar' || t === 
 const wishesRequired = (t: LeadType) => t === 'prodazh' || t === 'vykup'
 
 const MAX_PER_HOUR = 3
+const sentKey = (userId: number) => `lead_sent:${userId}`
 const limitKey = (userId: number) => `lead_limit:${userId}`
 const SHARE = '📱 Поділитись номером'
 const CANCEL = '❌ Скасувати'
@@ -154,8 +155,9 @@ async function saveLead(ctx: Context, s: LeadSession): Promise<number> {
 
 async function submit(ctx: Context, s: LeadSession) {
   const user = ctx.from!
-  const count = await redis.incr(limitKey(user.id))
-  if (count === 1) await redis.expire(limitKey(user.id), 3600)
+  // The form is already taken out of Redis: a failing counter must not lose it.
+  const count = await redis.incr(limitKey(user.id)).catch(() => 0)
+  if (count === 1) await redis.expire(limitKey(user.id), 3600).catch(() => {})
   if (count > MAX_PER_HOUR) { await showScreen(ctx, limitText, { reply_markup: homeKeyboard() }); return }
 
   let id: number
@@ -171,10 +173,7 @@ async function submit(ctx: Context, s: LeadSession) {
     return
   }
 
-  await showScreen(ctx,
-    `✅ <b>Заявку #${id} прийнято!</b>\n\nДякуємо, менеджер зв'яжеться протягом 30 хвилин у робочий час.\n📞 ${PHONE}`,
-    { reply_markup: mainMenu(await isAdmin(user.id)) })
-
+  // Admins first: the client may have blocked the bot, and that must not cost the lead.
   const link = s.carId !== undefined ? await getCar(s.carId).catch(() => null) : null
   const kb = new InlineKeyboard().url('💬 Написати клієнту', `tg://user?id=${user.id}`)
   const fallback = user.username ? new InlineKeyboard().url('💬 Написати клієнту', `https://t.me/${user.username}`) : undefined
@@ -185,7 +184,11 @@ async function submit(ctx: Context, s: LeadSession) {
     (s.budget ? `💵 <b>Бюджет:</b> ${esc(s.budget)}\n` : '') +
     (s.wishes ? `💬 <b>Побажання:</b> ${esc(s.wishes)}\n` : '') +
     `🔗 ${user.username ? `@${esc(user.username)}` : 'немає username'}\n📅 ${formatDate(new Date())}`,
-    kb, fallback)
+    kb, fallback).catch(err => console.error(`Admins not told about lead #${id}:`, err))
+
+  await showScreen(ctx,
+    `✅ <b>Заявку #${id} прийнято!</b>\n\nДякуємо, менеджер зв'яжеться протягом 30 хвилин у робочий час.\n📞 ${PHONE}`,
+    { reply_markup: mainMenu(await isAdmin(user.id)) })
 }
 
 /** Drops an unfinished form, and the phone keyboard with it. */
@@ -233,6 +236,7 @@ export function registerLeadHandlers(bot: Bot) {
       await ctx.answerCallbackQuery()
       const s = await getSession(ctx.from!.id)
       if (s?.step === step) { await run(ctx, s); return }
+      if (!s && ctx.match === 'lead_send' && await redis.exists(sentKey(ctx.from!.id))) return
       if (!s) await ctx.reply('⌛ Ця заявка вже неактивна. Почніть нову:', { reply_markup: mainMenu(await isAdmin(ctx.from!.id)) })
     }
 
@@ -254,6 +258,8 @@ export function registerLeadHandlers(bot: Bot) {
     await advance(ctx, { type: s.type, step: 'name', carId: s.carId, carTitle: s.carTitle }, 'name')
   }))
   bot.callbackQuery('lead_send', onStep('confirm', async (ctx) => {
+    // Set before the form is taken, so the second of two quick presses already sees it.
+    await redis.set(sentKey(ctx.from!.id), '1', { EX: 60 })
     const s = await takeSession(ctx.from!.id)
     if (s) await submit(ctx, s)
   }))
@@ -293,5 +299,21 @@ export function registerLeadHandlers(bot: Bot) {
       // budget / confirm are answered with buttons — show them again.
       await ask(ctx, s)
     }
+  })
+
+  // Photos, voice, stickers… Sellers send pictures of the car here: keep the form open.
+  bot.chatType('private').on('message', async (ctx, next) => {
+    const s = ctx.message.text || ctx.message.pinned_message ? null : await getSession(ctx.from.id)
+    if (!s) return next()
+    const { caption, media_group_id: album } = ctx.message
+    // Every photo of an album is a message of its own; answer only the first.
+    if (album && !await redis.set(`album:${ctx.from.id}:${album}`, '1', { NX: true, EX: 60 })) return
+    if (s.step === 'wishes' && caption?.trim()) {
+      s.wishes = truncate(caption.trim(), 1000)
+      await advance(ctx, s, 'confirm')
+      return
+    }
+    await ctx.reply('✍️ Тут потрібна відповідь текстом або кнопкою. Фото можна буде надіслати менеджеру напряму.')
+    await ask(ctx, s)
   })
 }

@@ -140,6 +140,34 @@ test('lead: survives a missing leads table', async () => {
   has(shown(await press(ADMIN, 'admin_list')), 'Іван')
 })
 
+test('lead: admins are told even when the reply to the client fails', async () => {
+  await fillLead()
+  setReject(c => (String(c.payload.chat_id) === String(CLIENT) ? 'Forbidden: bot was blocked by the user' : undefined))
+  has(shown(await press(CLIENT, 'lead_send'), ADMIN), 'Нова заявка')
+})
+
+test('lead: pressing send twice does not read as a failure', async () => {
+  await fillLead()
+  await press(CLIENT, 'lead_send')
+  assert.equal(shown(await press(CLIENT, 'lead_send')).includes('неактивна'), false)
+})
+
+test('lead: photos during the form keep it open, a caption is the answer', async () => {
+  const photo = (extra = {}) => message(CLIENT, { photo: [{ file_id: 'f', file_unique_id: 'u', width: 1, height: 1 }], ...extra })
+  await press(CLIENT, 'lead:prodazh')
+  has(shown(await photo()), 'Як вас звати')
+  await press(CLIENT, 'lead_name')
+  await text(CLIENT, '0681234567')
+  has(shown(await photo({ media_group_id: 'g', caption: 'BMW X5, 2019' })), 'BMW X5, 2019')
+  assert.equal(shown(await photo({ media_group_id: 'g' })), '')
+  has(shown(await press(CLIENT, 'lead_send'), ADMIN), 'BMW X5, 2019')
+})
+
+test('lead: a form opened in the previous version can be finished', async () => {
+  await redis.set(`session:${CLIENT}`, JSON.stringify({ type: 'ssha', step: 'details', name: 'Іван', phone: '+380681234567' }))
+  has(shown(await text(CLIENT, 'Audi Q5')), 'Audi Q5')
+})
+
 test('lead: another button leaves the form, so later text is not taken as an answer', async () => {
   await press(CLIENT, 'lead:zayavka')
   await press(CLIENT, 'faq')

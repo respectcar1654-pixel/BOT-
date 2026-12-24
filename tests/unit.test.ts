@@ -26,3 +26,7 @@ test('sold photo is a stamped transformation of the same original', () => {
   assert.doesNotMatch(photoUrl(url, false), /l_text/)
   assert.equal(photoUrl('https://other/x.jpg', true), 'https://other/x.jpg')
 })
+
+test('truncate never leaves half an emoji', () => {
+  assert.equal(truncate('abc😀def', 5), 'abc…')
+})

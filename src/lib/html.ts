@@ -2,9 +2,10 @@
 export const esc = (value: unknown): string =>
   String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
-/** Cuts plain text to `max` characters. Call it before `esc`, so an entity is never split. */
+/** Cuts plain text to `max` characters. Call it before `esc`, so an entity is never split;
+ * an emoji isn't either (Telegram rejects text with half of one). */
 export const truncate = (text: string, max: number): string =>
-  text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`
+  text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1)).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…`
 
 /** Date and time in Kharkiv, e.g. "24.12.2026, 14:05". */
 export const formatDate = (date: Date | string): string =>
