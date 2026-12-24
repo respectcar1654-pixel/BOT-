@@ -2,6 +2,9 @@ import { Bot, InlineKeyboard } from 'grammy'
 import { redis } from '../services/redis'
 import { db } from '../services/db'
 import { isAdmin } from '../middleware/auth'
+import { normalizeCategory } from '../services/cars'
+import { esc } from '../lib/html'
+import { SITE } from '../lib/business'
 import { uploadTelegramPhoto, TELEGRAM_MAX_FILE_BYTES } from '../services/photos'
 
 // "🖼 Головне фото": the admin sends one photo and it replaces photos[0] — the cover the
@@ -14,19 +17,14 @@ import { uploadTelegramPhoto, TELEGRAM_MAX_FILE_BYTES } from '../services/photos
 const STATE_TTL = 600
 const stateKey = (userId: number) => `edit_cover:${userId}`
 
-const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-
 const cancelKeyboard = (carId: string) =>
   new InlineKeyboard().text('❌ Скасувати', `edit_cover_cancel:${carId}`)
 
 const afterKeyboard = (carId: string) =>
   new InlineKeyboard().text('🖼 Змінити ще раз', `edit_cover:${carId}`).text('◀️ До авто', `edit_car:${carId}`)
 
-function catalogUrl(category: string): string | null {
-  const site = process.env.SITE_URL
-  if (!site) return null
-  return `${site.replace(/\/$/, '')}${category === 'moto' ? '/motocykly/catalog' : '/avto'}`
-}
+// Not SITE_URL: on production it is the Railway host, which only redirects.
+const catalogUrl = (category: string) => `${SITE}${normalizeCategory(category) === 'moto' ? '/motocykly/catalog' : '/avto'}`
 
 export function registerCoverHandlers(bot: Bot) {
   // Any other button or command leaves cover mode.
@@ -63,7 +61,7 @@ export function registerCoverHandlers(bot: Bot) {
     await redis.set(stateKey(userId), JSON.stringify({ carId }), { EX: STATE_TTL })
 
     const prompt =
-      `🖼 <b>${escapeHtml(title)}</b>\n\n` +
+      `🖼 <b>${esc(title)}</b>\n\n` +
       `${photos?.[0] ? 'Це поточне головне фото.' : 'У цього авто ще немає фото.'}\n` +
       'Надішліть <b>одне</b> нове фото — воно стане головним на сайті. Решта фото залишаться.\n' +
       '<i>Для максимальної якості можна надіслати файлом.</i>'
@@ -155,8 +153,8 @@ export function registerCoverHandlers(bot: Bot) {
     // The cover is saved — from here on a failure may only degrade the confirmation.
     const link = catalogUrl(updated.category)
     const caption =
-      `✅ Головне фото оновлено\n🚗 <b>${escapeHtml(updated.title)}</b>\n📸 Фото в галереї: ${updated.count}` +
-      (link ? `\n\n🌐 Вже на сайті: ${escapeHtml(link)}` : '')
+      `✅ Головне фото оновлено\n🚗 <b>${esc(updated.title)}</b>\n📸 Фото в галереї: ${updated.count}` +
+      `\n\n🌐 Вже на сайті: ${link}`
     const opts = { parse_mode: 'HTML' as const, reply_markup: afterKeyboard(carId) }
     try {
       // The stored URL, not the incoming file_id: a document's file_id can't be sent as a photo.

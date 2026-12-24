@@ -1,6 +1,8 @@
 import { Bot, Context, InlineKeyboard } from 'grammy'
 import { db } from '../services/db'
 import { isAdmin } from '../middleware/auth'
+import { SOLD_SQL } from '../services/cars'
+import { esc } from '../lib/html'
 import { adminMenu } from './menus'
 
 // Admin car lists ("🗑 Мої авто", /deletecars, "✏️ Редагувати авто") are paged with ◀️ ▶️:
@@ -10,9 +12,13 @@ import { adminMenu } from './menus'
 
 const PAGE_SIZE = 8
 
-type ListKind = 'cars' | 'delcars' | 'editcars'
+type ListKind = 'cars' | 'delcars' | 'editcars' | 'tosell' | 'sold'
 
-interface CarRow { id: number; title: string; price: string; is_active: boolean }
+export const isListKind = (value: string): value is ListKind => value in LISTS
+
+interface CarRow { id: number; title: string; price: string; is_active: boolean; is_sold: boolean }
+
+const soldMark = (car: CarRow) => (car.is_sold ? '🏷 ' : '')
 
 const LISTS: Record<ListKind, {
   where: string
@@ -24,25 +30,40 @@ const LISTS: Record<ListKind, {
   cars: {
     where: 'TRUE',
     orderBy: 'created_at DESC, id DESC',
-    heading: '🚗 *Список авто*',
+    heading: '🚗 <b>Список авто</b>',
     empty: '🚗 Авто ще немає. Додайте через /addcar',
     addRows: (kb, car, page) => kb
-      .text(`${car.is_active ? '✅' : '❌'} ${car.title} — ${car.price}`, `car_toggle:${car.id}:${page}`).row()
+      .text(`${car.is_active ? '✅' : '❌'} ${soldMark(car)}${car.title} — ${car.price}`, `car_toggle:${car.id}:${page}`).row()
+      .text(car.is_sold ? '↩️ Зняти позначку «Продано»' : '🏷 Позначити як продане', `sold_ask:${car.id}:${car.is_sold ? 0 : 1}:cars.${page}`).row()
       .text('🗑 Видалити', `car_delete:${car.id}:${page}`).row(),
   },
   delcars: {
     where: 'is_active = true',
     orderBy: 'created_at DESC, id DESC',
-    heading: '🗑 *Оберіть авто для видалення*',
+    heading: '🗑 <b>Оберіть авто для видалення</b>',
     empty: '🗃 Каталог порожній',
-    addRows: (kb, car, page) => kb.text(`❌ ${car.title} — ${car.price}`, `del_car:${car.id}:${page}`).row(),
+    addRows: (kb, car, page) => kb.text(`❌ ${soldMark(car)}${car.title} — ${car.price}`, `del_car:${car.id}:${page}`).row(),
   },
   editcars: {
     where: 'is_active = true',
     orderBy: 'id DESC',
-    heading: '✏️ *Оберіть авто для редагування*',
+    heading: '✏️ <b>Оберіть авто для редагування</b>',
     empty: '🚗 Авто ще немає.',
-    addRows: (kb, car) => kb.text(`${car.title} — ${car.price}`, `edit_car:${car.id}`).row(),
+    addRows: (kb, car) => kb.text(`${soldMark(car)}${car.title} — ${car.price}`, `edit_car:${car.id}`).row(),
+  },
+  tosell: {
+    where: `is_active = true AND NOT ${SOLD_SQL}`,
+    orderBy: 'created_at DESC, id DESC',
+    heading: '🏷 <b>Яке авто продано?</b>',
+    empty: '🚗 Немає авто у продажу.',
+    addRows: (kb, car, page) => kb.text(`🏷 ${car.title} — ${car.price}`, `sold_ask:${car.id}:1:tosell.${page}`).row(),
+  },
+  sold: {
+    where: SOLD_SQL,
+    orderBy: 'id DESC',
+    heading: '📋 <b>Продані авто</b> — натисніть, щоб зняти позначку',
+    empty: '🏷 Проданих авто ще немає.',
+    addRows: (kb, car, page) => kb.text(`↩️ ${car.title} — ${car.price}`, `sold_ask:${car.id}:0:sold.${page}`).row(),
   },
 }
 
@@ -56,7 +77,7 @@ async function renderList(kind: ListKind, requestedPage: number) {
   // Clamp: deleting the last car on the last page must not leave an empty page.
   const page = Math.min(Math.max(requestedPage, 0), pages - 1)
   const res = await db.query<CarRow>(
-    `SELECT id, title, price, is_active FROM cars WHERE ${list.where} ORDER BY ${list.orderBy} LIMIT $1 OFFSET $2`,
+    `SELECT id, title, price, is_active, ${SOLD_SQL} AS is_sold FROM cars WHERE ${list.where} ORDER BY ${list.orderBy} LIMIT $1 OFFSET $2`,
     [PAGE_SIZE, page * PAGE_SIZE]
   )
 
@@ -68,22 +89,24 @@ async function renderList(kind: ListKind, requestedPage: number) {
       .text(`${page + 1} / ${pages}`, 'noop')
       .text('▶️', `list:${kind}:${(page + 1) % pages}`)
   }
+  if (kind === 'tosell' || kind === 'sold') kb.row().text('◀️ Назад', 'admin_sold')
+  else kb.row().text('⚙️ Адмін панель', 'admin_home')
   const text = `${list.heading} (${total})${pages > 1 ? `\nСторінка ${page + 1} з ${pages}` : ''}`
   return { text, kb }
 }
 
 async function sendList(ctx: Context, kind: ListKind) {
   const view = await renderList(kind, 0)
-  if (!view) { await ctx.reply(LISTS[kind].empty, { reply_markup: kind === 'editcars' ? adminMenu() : undefined }); return }
-  await ctx.reply(view.text, { parse_mode: 'Markdown', reply_markup: view.kb })
+  if (!view) { await ctx.reply(LISTS[kind].empty, { reply_markup: adminMenu() }); return }
+  await ctx.reply(view.text, { parse_mode: 'HTML', reply_markup: view.kb })
 }
 
 /** Redraws the list in the message whose button was pressed. */
-async function redrawList(ctx: Context, kind: ListKind, page: number) {
+export async function redrawList(ctx: Context, kind: ListKind, page: number) {
   const view = await renderList(kind, page)
   const edit = view
-    ? ctx.editMessageText(view.text, { parse_mode: 'Markdown', reply_markup: view.kb })
-    : ctx.editMessageText(LISTS[kind].empty)
+    ? ctx.editMessageText(view.text, { parse_mode: 'HTML', reply_markup: view.kb })
+    : ctx.editMessageText(LISTS[kind].empty, { reply_markup: adminMenu() })
   await edit.catch((err: Error) => {
     // Pressing a button that changes nothing (e.g. the only page) is not an error.
     if (!err.message.includes('message is not modified')) throw err
@@ -93,8 +116,8 @@ async function redrawList(ctx: Context, kind: ListKind, page: number) {
 export function registerCarListHandlers(bot: Bot) {
   bot.callbackQuery('noop', (ctx) => ctx.answerCallbackQuery())
 
-  bot.command('deletecars', async (ctx) => {
-    if (!await isAdmin(ctx.from!.id)) return
+  bot.command('deletecars', async (ctx, next) => {
+    if (!ctx.from || !await isAdmin(ctx.from.id)) return next()
     await sendList(ctx, 'delcars')
   })
 
@@ -110,7 +133,7 @@ export function registerCarListHandlers(bot: Bot) {
     await sendList(ctx, 'editcars')
   })
 
-  bot.callbackQuery(/^list:(cars|delcars|editcars):(\d+)$/, async (ctx) => {
+  bot.callbackQuery(/^list:(cars|delcars|editcars|tosell|sold):(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery()
     if (!await isAdmin(ctx.from.id)) return
     await redrawList(ctx, ctx.match[1] as ListKind, Number(ctx.match[2]))
@@ -141,8 +164,9 @@ export function registerCarListHandlers(bot: Bot) {
       await fetch(`${process.env.SITE_URL}/api/cars/${ctx.match[1]}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${process.env.UPLOAD_SECRET}` },
+        signal: AbortSignal.timeout(10_000),
       })
-    } catch {}
+    } catch (err) { console.error(`Site not told about deleted car ${ctx.match[1]}:`, err) }
     const res = await db.query<{ title: string }>('DELETE FROM cars WHERE id = $1 RETURNING title', [ctx.match[1]])
     if (ctx.match[2] === undefined) {
       await ctx.answerCallbackQuery()
@@ -161,7 +185,7 @@ export function registerCarListHandlers(bot: Bot) {
     if (ctx.match[2] === undefined) {
       await ctx.answerCallbackQuery()
       if (res.rows.length === 0) { await ctx.reply('❌ Авто не знайдено'); return }
-      await ctx.reply(`✅ Авто *${res.rows[0].title}* прибрано з каталогу`, { parse_mode: 'Markdown' })
+      await ctx.reply(`✅ Авто <b>${esc(res.rows[0].title)}</b> прибрано з каталогу`, { parse_mode: 'HTML' })
       return
     }
     await ctx.answerCallbackQuery({ text: res.rows.length ? `✅ Прибрано з каталогу: ${res.rows[0].title}` : 'Авто не знайдено' })

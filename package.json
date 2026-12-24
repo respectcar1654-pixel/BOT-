@@ -4,7 +4,8 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
-    "dev": "ts-node src/index.ts"
+    "dev": "ts-node src/index.ts",
+    "test": "node --require ts-node/register/transpile-only --test --test-concurrency=1 tests/*.test.ts"
   },
   "dependencies": {
     "cloudinary": "^2.10.0",

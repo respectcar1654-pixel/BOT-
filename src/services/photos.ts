@@ -15,7 +15,9 @@ export async function uploadTelegramPhoto(
   const file = await api.getFile(fileId)
   if (!file.file_path) throw new Error(`Telegram returned no file_path for ${fileId}`)
 
-  const res = await fetch(`https://api.telegram.org/file/bot${process.env.TELEGRAM_BOT_TOKEN}/${file.file_path}`)
+  const res = await fetch(`https://api.telegram.org/file/bot${process.env.TELEGRAM_BOT_TOKEN}/${file.file_path}`, {
+    signal: AbortSignal.timeout(60_000),
+  })
   if (!res.ok) throw new Error(`Telegram file download failed: HTTP ${res.status}`)
   const buffer = Buffer.from(await res.arrayBuffer())
 

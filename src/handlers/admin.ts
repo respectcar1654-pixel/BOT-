@@ -1,10 +1,15 @@
-import { Bot, InlineKeyboard } from 'grammy'
+import { Bot, Context, InlineKeyboard } from 'grammy'
 import { randomUUID } from 'crypto'
 import { redis } from '../services/redis'
 import { uploadTelegramPhoto } from '../services/photos'
 import { db } from '../services/db'
-import { isAdmin, notifyAllAdmins } from '../middleware/auth'
-import { adminMenu, categoryKeyboard } from './menus'
+import { isAdmin } from '../middleware/auth'
+import { getCar, normalizeCategory } from '../services/cars'
+import { esc, formatDate, truncate, unescapeSite } from '../lib/html'
+import { showScreen } from '../lib/ui'
+import { adminMenu, categoryKeyboard, categoryLabel, mainMenu, ADMIN_HELP_TEXT } from './menus'
+import { setAdminCommands } from './admins'
+import { LEAD_LABELS } from './leads'
 
 export interface AddCarSession {
   step: 'title'|'price'|'year'|'mileage'|'engine'|'description'|'category'|'photos'
@@ -22,37 +27,90 @@ export interface AddCarSession {
 }
 
 const ADDCAR_STEPS: Record<string, { next: AddCarSession['step'] | null; prompt: string }> = {
-  title:       { next: 'price',       prompt: '✍️ *Крок 2/7* — Введіть ціну авто:\n_Наприклад: $25,000_' },
-  price:       { next: 'year',        prompt: '📅 *Крок 3/7* — Введіть рік випуску:' },
-  year:        { next: 'mileage',     prompt: '🔢 *Крок 4/7* — Введіть пробіг:\n_Наприклад: 85,000 км_' },
-  mileage:     { next: 'engine',      prompt: '⚙️ *Крок 5/7* — Введіть двигун:\n_Наприклад: 3.0L V6 Diesel_' },
-  engine:      { next: 'description', prompt: '📝 *Крок 6/7* — Введіть опис авто:' },
-  description: { next: 'category',    prompt: '🏷 *Крок 7/7* — Оберіть категорію (авто або мото):' },
-  category:    { next: 'photos',      prompt: '📸 *Крок 8* — Надсилайте фото (до 10 штук).\nКоли закінчите — надішліть /done' },
+  title:       { next: 'price',       prompt: '✍️ <b>Крок 2/7</b> — Введіть ціну авто:\n<i>Наприклад: $25,000</i>' },
+  price:       { next: 'year',        prompt: '📅 <b>Крок 3/7</b> — Введіть рік випуску:' },
+  year:        { next: 'mileage',     prompt: '🔢 <b>Крок 4/7</b> — Введіть пробіг:\n<i>Наприклад: 85,000 км</i>' },
+  mileage:     { next: 'engine',      prompt: '⚙️ <b>Крок 5/7</b> — Введіть двигун:\n<i>Наприклад: 3.0L V6 Diesel</i>' },
+  engine:      { next: 'description', prompt: '📝 <b>Крок 6/7</b> — Введіть опис авто:' },
+  description: { next: 'category',    prompt: '🏷 <b>Крок 7/7</b> — Оберіть категорію (авто або мото):' },
+  category:    { next: 'photos',      prompt: '📸 <b>Крок 8</b> — Надсилайте фото (до 10 штук).\nКоли закінчите — надішліть /done' },
   photos:      { next: null,          prompt: '' },
+}
+
+const HTML = { parse_mode: 'HTML' as const }
+
+/** Drops every unfinished admin input, so the next text or photo can't land in the wrong flow. */
+async function resetAdminFlows(userId: number) {
+  await redis.del([`addcar:${userId}`, `photos_list:${userId}`, `edit_field:${userId}`, `admin_action:${userId}`])
+}
+
+async function startCarForm(ctx: Context, edit?: { id: string; keepPhotos: boolean }) {
+  const userId = ctx.from!.id
+  await resetAdminFlows(userId)
+  const session: AddCarSession = {
+    step: 'title', sessionKey: randomUUID().replace(/-/g, ''), photos: [],
+    ...(edit ? { editCarId: edit.id, keepPhotos: edit.keepPhotos } : {}),
+  }
+  await redis.set(`addcar:${userId}`, JSON.stringify(session), { EX: 7200 })
+  await ctx.reply(edit
+    ? '📝 <b>Крок 1/7</b> — Введіть нову назву авто:'
+    : '🚗 <b>Додати авто у каталог</b>\n\n<b>Крок 1/7</b> — Введіть назву авто:\n<i>Наприклад: BMW X5 2022</i>', HTML)
+}
+
+/** The "✏️ Редагувати авто" card of one car, or null when it no longer exists. */
+export async function carEditorView(id: string | number) {
+  const car = await getCar(id)
+  if (!car) return null
+  const kb = new InlineKeyboard()
+    .text('📝 Назва', `edit_field:${car.id}:title`).text('💰 Ціна', `edit_field:${car.id}:price`).row()
+    .text('📅 Рік', `edit_field:${car.id}:year`).text('🔢 Пробіг', `edit_field:${car.id}:mileage`).row()
+    .text('⚙️ Двигун', `edit_field:${car.id}:engine`).text('🏷 Категорія', `edit_field:${car.id}:category`).row()
+    .text('📄 Опис', `edit_field:${car.id}:description`).text('🖼 Головне фото', `edit_cover:${car.id}`).row()
+    .text('🔄 Змінити все + фото', `edit_full:${car.id}`).row()
+    .text('🔄 Змінити все (фото зберегти)', `edit_nophoto:${car.id}`).row()
+    .text(car.is_sold ? '↩️ Зняти позначку «Продано»' : '🏷 Позначити як продане', `sold_ask:${car.id}:${car.is_sold ? 0 : 1}:edit`).row()
+    .text('◀️ Назад', 'admin_editcar')
+  const text = `✏️ <b>${esc(car.title)}</b>${car.is_sold ? ' — 🏷 ПРОДАНО' : ''}\n💰 ${esc(car.price)} | 📅 ${esc(car.year)} | 🔢 ${esc(car.mileage)}\n` +
+    `⚙️ ${esc(car.engine)}\n🏷 ${esc(categoryLabel(normalizeCategory(car.category)))}`
+  return { text, kb }
 }
 
 export function registerAdminHandlers(bot: Bot) {
   // /admin
   bot.command('admin', async (ctx) => {
-    if (!await isAdmin(ctx.from!.id)) return
-    await ctx.reply('⚙️ *Адмін панель*', { parse_mode: 'Markdown', reply_markup: adminMenu() })
+    if (!ctx.from) return
+    if (!await isAdmin(ctx.from.id)) { await ctx.reply('⛔️ Доступ заборонено', { reply_markup: mainMenu() }); return }
+    await ctx.reply(`⚙️ <b>Адмін панель Respect Car</b>\n\nВітаємо, ${esc(ctx.from.first_name || 'адміне')}!`, { ...HTML, reply_markup: adminMenu() })
+  })
+
+  bot.callbackQuery('admin_home', async (ctx) => {
+    await ctx.answerCallbackQuery()
+    if (!await isAdmin(ctx.from.id)) return
+    await showScreen(ctx, '⚙️ <b>Адмін панель Respect Car</b>', { reply_markup: adminMenu() })
+  })
+
+  bot.callbackQuery('admin_client_menu', async (ctx) => {
+    await ctx.answerCallbackQuery()
+    if (!await isAdmin(ctx.from.id)) return
+    await ctx.reply('👤 <b>Меню клієнта</b>\n\nОберіть, що вас цікавить:', { ...HTML, reply_markup: mainMenu(true) })
+  })
+
+  bot.callbackQuery('admin_help', async (ctx) => {
+    await ctx.answerCallbackQuery()
+    if (!await isAdmin(ctx.from.id)) return
+    await ctx.reply(ADMIN_HELP_TEXT, { ...HTML, reply_markup: adminMenu() })
   })
 
   // /addcar
-  bot.command('addcar', async (ctx) => {
-    if (!await isAdmin(ctx.from!.id)) return
-    const sessionKey = randomUUID().replace(/-/g, '')
-    const session: AddCarSession = { step: 'title', sessionKey, photos: [] }
-    await redis.del(`photos_list:${ctx.from!.id}`)
-    await redis.set(`addcar:${ctx.from!.id}`, JSON.stringify(session), { EX: 7200 })
-    await ctx.reply('🚗 *Додати авто у каталог*\n\n*Крок 1/7* — Введіть назву авто:\n_Наприклад: BMW X5 2022_', { parse_mode: 'Markdown' })
+  bot.command('addcar', async (ctx, next) => {
+    if (!ctx.from || !await isAdmin(ctx.from.id)) return next()
+    await startCarForm(ctx)
   })
 
   // /done
-  bot.command('done', async (ctx) => {
-    const userId = ctx.from!.id
-    if (!await isAdmin(userId)) return
+  bot.command('done', async (ctx, next) => {
+    if (!ctx.from || !await isAdmin(ctx.from.id)) return next()
+    const userId = ctx.from.id
     const raw = await redis.get(`addcar:${userId}`)
     if (!raw) { await ctx.reply('❌ Немає активного діалогу. Почніть з /addcar'); return }
     const session: AddCarSession = JSON.parse(raw)
@@ -69,7 +127,7 @@ export function registerAdminHandlers(bot: Bot) {
       )
       await redis.del(`addcar:${userId}`)
       await redis.del(`photos_list:${userId}`)
-      await ctx.reply(`✅ *Авто оновлено!*\n\n🚗 ${session.title}`, { parse_mode: 'Markdown', reply_markup: adminMenu() })
+      await ctx.reply(`✅ <b>Авто оновлено!</b>\n\n🚗 ${esc(session.title)}`, { ...HTML, reply_markup: adminMenu() })
       return
     }
 
@@ -79,10 +137,10 @@ export function registerAdminHandlers(bot: Bot) {
       [session.title, session.price, session.year||'', session.mileage||'', session.engine||'', session.description||'', session.photos, session.category||'sedan']
     )
     await redis.del(`addcar:${userId}`)
-      await redis.del(`photos_list:${userId}`)
+    await redis.del(`photos_list:${userId}`)
     await ctx.reply(
-      `✅ *Авто додано!*\n\n🚗 ${session.title}\n💰 ${session.price}\n📸 ${session.photos.length} фото\n🆔 ID: ${result.rows[0].id}`,
-      { parse_mode: 'Markdown' }
+      `✅ <b>Авто додано!</b>\n\n🚗 ${esc(session.title)}\n💰 ${esc(session.price)}\n📸 ${session.photos.length} фото\n🆔 ID: ${result.rows[0].id}`,
+      { ...HTML, reply_markup: adminMenu() }
     )
   })
 
@@ -99,8 +157,10 @@ export function registerAdminHandlers(bot: Bot) {
     session.step = 'photos'
     await redis.set(`addcar:${userId}`, JSON.stringify(session), { EX: 7200 })
     await ctx.editMessageText(
-      `✅ Категорія: *${ctx.match[1]}*\n\n📸 *Крок 8* — Надсилайте фото (до 10 штук).\nКоли закінчите — надішліть /done`,
-      { parse_mode: 'Markdown' }
+      `✅ Категорія: <b>${esc(categoryLabel(ctx.match[1]))}</b>\n\n` + (session.keepPhotos
+        ? 'Фото лишаються без змін. Надішліть /done щоб зберегти.'
+        : '📸 <b>Крок 8</b> — Надсилайте фото (до 10 штук).\nКоли закінчите — надішліть /done'),
+      HTML
     )
   })
 
@@ -108,73 +168,38 @@ export function registerAdminHandlers(bot: Bot) {
   bot.callbackQuery('admin_addcar', async (ctx) => {
     await ctx.answerCallbackQuery()
     if (!await isAdmin(ctx.from.id)) return
-    await ctx.api.sendMessage(ctx.from.id, '/addcar')
-    ctx.reply('Використайте команду /addcar')
+    await startCarForm(ctx)
   })
 
   bot.callbackQuery('admin_list', async (ctx) => {
     await ctx.answerCallbackQuery()
     if (!await isAdmin(ctx.from.id)) return
-    const res = await db.query(`SELECT id, full_name, phone, type, status, created_at FROM applications ORDER BY created_at DESC LIMIT 10`)
-    if (res.rows.length === 0) { await ctx.reply('📋 Заявок ще немає'); return }
-    const typeLabels: Record<string, string> = { prodazh: '🚗 Продаж', vykup: '💰 Викуп', ssha: '🇺🇸 США', moto: '🏍 Мото', site_form: '🌐 Сайт' }
+    interface Row { id: number; name: string; phone: string; type: string; status: string; details: string; created_at: Date }
+    const legacy = `SELECT id, full_name AS name, phone, type, status, COALESCE(data ->> 'details', data ->> 'message', '') AS details,
+                           created_at::timestamptz AS created_at FROM applications`
+    const leads = `SELECT id, name, phone, type, status, concat_ws(' · ', NULLIF(car_title, ''), NULLIF(budget, ''), NULLIF(wishes, '')),
+                          created_at FROM leads`
+    const page = 'ORDER BY created_at DESC LIMIT 10'
+    const res = await db.query<Row>(`${legacy} UNION ALL ${leads} ${page}`)
+      .catch(() => db.query<Row>(`${legacy} ${page}`)) // `leads` is not there yet
+    if (res.rows.length === 0) { await ctx.reply('📋 Заявок ще немає', { reply_markup: adminMenu() }); return }
     const statusLabels: Record<string, string> = { new: '🆕', in_progress: '⏳', done: '✅', cancelled: '❌' }
-    let text = '📋 *Останні 10 заявок:*\n\n'
-    for (const r of res.rows) {
-      text += `${statusLabels[r.status] || '🆕'} #${r.id} — ${typeLabels[r.type] || r.type}\n`
-      text += `👤 ${r.full_name} | 📞 ${r.phone}\n`
-      text += `📅 ${new Date(r.created_at).toLocaleString('uk-UA', { timeZone: 'Europe/Kiev' })}\n\n`
-    }
-    await ctx.reply(text, { parse_mode: 'Markdown' })
-  })
-
-  bot.callbackQuery('admin_add', async (ctx) => {
-    await ctx.answerCallbackQuery()
-    if (!await isAdmin(ctx.from.id)) return
-    await redis.set(`admin_action:${ctx.from.id}`, 'add_admin', { EX: 300 })
-    await ctx.reply('➕ Введіть Telegram ID нового адміна:', { parse_mode: 'Markdown' })
-  })
-
-  bot.callbackQuery('admin_admins', async (ctx) => {
-    await ctx.answerCallbackQuery()
-    if (!await isAdmin(ctx.from.id)) return
-    const res = await db.query('SELECT chat_id, username, created_at FROM admins ORDER BY created_at')
-    let text = '👥 *Адміни:*\n\n'
-    for (const r of res.rows) text += `• ${r.username || 'невідомо'} — \`${r.chat_id}\`\n`
-    const kb = new InlineKeyboard()
-    for (const r of res.rows) {
-      if (String(r.chat_id) !== process.env.TELEGRAM_ADMIN_CHAT_ID)
-        kb.text(`❌ Видалити ${r.username || r.chat_id}`, `del_admin:${r.chat_id}`).row()
-    }
-    await ctx.reply(text, { parse_mode: 'Markdown', reply_markup: kb })
-  })
-
-  bot.callbackQuery(/^del_admin:(.+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery()
-    if (!await isAdmin(ctx.from.id)) return
-    await db.query('DELETE FROM admins WHERE chat_id = $1', [ctx.match[1]])
-    await ctx.reply(`✅ Адміна \`${ctx.match[1]}\` видалено`, { parse_mode: 'Markdown' })
+    const text = res.rows.map(r =>
+      `${statusLabels[r.status] || '🆕'} #${r.id} — ${esc(LEAD_LABELS[r.type] || r.type)}\n` +
+      `👤 ${esc(truncate(unescapeSite(r.name), 60))} | 📞 ${esc(truncate(unescapeSite(r.phone), 30))}\n` +
+      (r.details ? `💬 ${esc(truncate(unescapeSite(r.details), 150))}\n` : '') +
+      `📅 ${formatDate(r.created_at)}`
+    ).join('\n\n')
+    await ctx.reply(`📋 <b>Останні заявки:</b>\n\n${text}`, { ...HTML, reply_markup: new InlineKeyboard().text('⚙️ Адмін панель', 'admin_home') })
   })
 
   // Редагування авто
   bot.callbackQuery(/^edit_car:(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery()
     if (!await isAdmin(ctx.from.id)) return
-    const res = await db.query('SELECT * FROM cars WHERE id = $1', [ctx.match[1]])
-    if (res.rows.length === 0) { await ctx.reply('❌ Авто не знайдено'); return }
-    const car = res.rows[0]
-    const kb = new InlineKeyboard()
-      .text('📝 Назва', `edit_field:${car.id}:title`).text('💰 Ціна', `edit_field:${car.id}:price`).row()
-      .text('📅 Рік', `edit_field:${car.id}:year`).text('🔢 Пробіг', `edit_field:${car.id}:mileage`).row()
-      .text('⚙️ Двигун', `edit_field:${car.id}:engine`).text('🏷 Категорія', `edit_field:${car.id}:category`).row()
-      .text('📄 Опис', `edit_field:${car.id}:description`).text('🖼 Головне фото', `edit_cover:${car.id}`).row()
-      .text('🔄 Змінити все + фото', `edit_full:${car.id}`).row()
-      .text('🔄 Змінити все (фото зберегти)', `edit_nophoto:${car.id}`).row()
-      .text('◀️ Назад', 'admin_editcar')
-    await ctx.reply(
-      `✏️ *${car.title}*\n💰 ${car.price} | 📅 ${car.year} | 🔢 ${car.mileage}\n⚙️ ${car.engine}\n🏷 ${car.category}`,
-      { parse_mode: 'Markdown', reply_markup: kb }
-    )
+    const view = await carEditorView(ctx.match[1])
+    if (!view) { await ctx.reply('❌ Авто не знайдено'); return }
+    await ctx.reply(view.text, { ...HTML, reply_markup: view.kb })
   })
 
   bot.callbackQuery(/^edit_field:(\d+):(\w+)$/, async (ctx) => {
@@ -182,6 +207,11 @@ export function registerAdminHandlers(bot: Bot) {
     if (!await isAdmin(ctx.from.id)) return
     const [carId, field] = [ctx.match[1], ctx.match[2]]
     const fieldNames: Record<string, string> = { title: 'назву', price: 'ціну', year: 'рік', mileage: 'пробіг', engine: 'двигун', category: 'категорію', description: 'опис' }
+    await resetAdminFlows(ctx.from.id)
+    if (field === 'category') {
+      await ctx.reply('🏷 Оберіть нову категорію:', { reply_markup: categoryKeyboard(`setcat:${carId}:`) })
+      return
+    }
     await redis.set(`edit_field:${ctx.from.id}`, JSON.stringify({ carId, field }), { EX: 300 })
     await ctx.reply(`✏️ Введіть нову ${fieldNames[field] || field}:`)
   })
@@ -189,29 +219,32 @@ export function registerAdminHandlers(bot: Bot) {
   bot.callbackQuery(/^edit_full:(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery()
     if (!await isAdmin(ctx.from.id)) return
-    const sessionKey = randomUUID().replace(/-/g, '')
-    const session: AddCarSession = { step: 'title', sessionKey, photos: [], editCarId: ctx.match[1], keepPhotos: false }
-    await redis.set(`addcar:${ctx.from.id}`, JSON.stringify(session), { EX: 7200 })
-    await ctx.reply('📝 *Крок 1/7* — Введіть нову назву авто:', { parse_mode: 'Markdown' })
+    await startCarForm(ctx, { id: ctx.match[1], keepPhotos: false })
   })
 
   bot.callbackQuery(/^edit_nophoto:(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery()
     if (!await isAdmin(ctx.from.id)) return
-    const sessionKey = randomUUID().replace(/-/g, '')
-    const session: AddCarSession = { step: 'title', sessionKey, photos: [], editCarId: ctx.match[1], keepPhotos: true }
-    await redis.set(`addcar:${ctx.from.id}`, JSON.stringify(session), { EX: 7200 })
-    await ctx.reply('📝 *Крок 1/7* — Введіть нову назву авто:', { parse_mode: 'Markdown' })
+    await startCarForm(ctx, { id: ctx.match[1], keepPhotos: true })
+  })
+
+  bot.callbackQuery(/^setcat:(\d+):(sedan|suv|crossover|premium|moto)$/, async (ctx) => {
+    await ctx.answerCallbackQuery()
+    if (!await isAdmin(ctx.from.id)) return
+    await db.query('UPDATE cars SET category = $1 WHERE id = $2', [ctx.match[2], ctx.match[1]])
+    const view = await carEditorView(ctx.match[1])
+    await showScreen(ctx, view ? `✅ Категорію оновлено\n\n${view.text}` : '❌ Авто не знайдено', { reply_markup: view?.kb })
   })
 
   // Фото
-  bot.on('message:photo', async (ctx) => {
+  bot.on('message:photo', async (ctx, next) => {
     const userId = ctx.from.id
-    if (!await isAdmin(userId)) return
+    if (!await isAdmin(userId)) return next()
     const raw = await redis.get(`addcar:${userId}`)
-    if (!raw) return
+    if (!raw) return next()
     const session: AddCarSession = JSON.parse(raw)
-    if (session.step !== 'photos') return
+    if (session.step !== 'photos') { await ctx.reply('📸 Фото — останній крок. Спочатку завершіть попередні.'); return }
+    if (session.keepPhotos) { await ctx.reply('Фото лишаються без змін. Надішліть /done щоб зберегти.'); return }
     const currentCount = await redis.lLen(`photos_list:${userId}`)
     if (currentCount >= 10) { await ctx.reply('⚠️ Максимум 10 фото. Надішліть /done щоб зберегти.'); return }
 
@@ -247,11 +280,11 @@ export function registerAdminHandlers(bot: Bot) {
   })
 
   // Текстові повідомлення адміна
-  bot.on('message:text', async (ctx) => {
+  bot.on('message:text', async (ctx, next) => {
     const userId = ctx.from.id
     const text = ctx.message.text
-    if (text.startsWith('/')) return
-    if (!await isAdmin(userId)) return
+    if (text.startsWith('/')) return next()
+    if (!await isAdmin(userId)) return next()
 
     const addcarRaw = await redis.get(`addcar:${userId}`)
     if (addcarRaw) {
@@ -264,9 +297,9 @@ export function registerAdminHandlers(bot: Bot) {
       session.step = ADDCAR_STEPS[stepKey].next as AddCarSession['step']
       await redis.set(`addcar:${userId}`, JSON.stringify(session), { EX: 7200 })
       if (session.step === 'category') {
-        await ctx.reply(ADDCAR_STEPS[stepKey].prompt, { parse_mode: 'Markdown', reply_markup: categoryKeyboard() })
+        await ctx.reply(ADDCAR_STEPS[stepKey].prompt, { ...HTML, reply_markup: categoryKeyboard() })
       } else {
-        await ctx.reply(ADDCAR_STEPS[stepKey].prompt, { parse_mode: 'Markdown' })
+        await ctx.reply(ADDCAR_STEPS[stepKey].prompt, HTML)
       }
       return
     }
@@ -274,11 +307,12 @@ export function registerAdminHandlers(bot: Bot) {
     const editFieldRaw = await redis.get(`edit_field:${userId}`)
     if (editFieldRaw) {
       const { carId, field } = JSON.parse(editFieldRaw)
-      const ALLOWED_FIELDS = ['title', 'price', 'year', 'mileage', 'engine', 'category', 'description']
+      const ALLOWED_FIELDS = ['title', 'price', 'year', 'mileage', 'engine', 'description']
       if (!ALLOWED_FIELDS.includes(field)) { await redis.del(`edit_field:${userId}`); await ctx.reply('❌ Недозволене поле'); return }
       await db.query(`UPDATE cars SET ${field} = $1 WHERE id = $2`, [text, carId])
       await redis.del(`edit_field:${userId}`)
-      await ctx.reply(`✅ *${field}* оновлено!`, { parse_mode: 'Markdown', reply_markup: adminMenu() })
+      const view = await carEditorView(carId)
+      await ctx.reply(view ? `✅ Збережено!\n\n${view.text}` : '❌ Авто не знайдено', { ...HTML, reply_markup: view?.kb ?? adminMenu() })
       return
     }
 
@@ -288,8 +322,15 @@ export function registerAdminHandlers(bot: Bot) {
       if (!/^\d+$/.test(newId)) { await ctx.reply('❌ Невірний формат. Введіть числовий Telegram ID'); return }
       await db.query(`INSERT INTO admins (chat_id, username, added_by) VALUES ($1, $2, $3) ON CONFLICT (chat_id) DO NOTHING`, [newId, '', userId])
       await redis.del(`admin_action:${userId}`)
-      await ctx.reply(`✅ Адміна \`${newId}\` додано!`, { parse_mode: 'Markdown', reply_markup: adminMenu() })
-      try { await bot.api.sendMessage(Number(newId), `✅ Вас додано як адміна бота *Respect Car*\n\nНатисніть /admin для входу в панель`, { parse_mode: 'Markdown' }) } catch {}
+      let notified = true
+      await ctx.api.sendMessage(Number(newId), '✅ Вас додано як адміна бота <b>Respect Car</b>\n\nНатисніть /admin для входу в панель', HTML)
+        .catch(() => { notified = false })
+      await setAdminCommands(ctx.api, newId)
+      await ctx.reply(`✅ Адміна <code>${newId}</code> додано!${notified ? '' : '\n\n⚠️ Бот не може йому написати — нехай відкриє бота і натисне /start.'}`,
+        { ...HTML, reply_markup: adminMenu() })
+      return
     }
+
+    return next()
   })
 }
